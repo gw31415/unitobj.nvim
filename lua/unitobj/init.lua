@@ -93,16 +93,21 @@ local function trim(buf, r)
             sc = s - 1
             break
         end
-        sr, sc = sr + 1, 0
+        if sr >= er then return nil end
+        sr, sc = vim.fn.nextnonblank(sr + 2) - 1, 0
+        if sr < 0 then return nil end
     end
     while true do
         if er < sr or (er == sr and ec <= sc) then return nil end
-        local e = line_at(buf, er):sub(1, ec):find('%S%s*$')
+        local text = line_at(buf, er)
+        if ec > 0 and text:sub(ec, ec):find('%S') then break end
+        local e = text:sub(1, ec):find('%S%s*$')
         if e and (er > sr or e > sc) then
             ec = e
             break
         end
-        er = er - 1
+        er = vim.fn.prevnonblank(er) - 1
+        if er < sr then return nil end
         ec = #line_at(buf, er)
     end
     return { sr, sc, er, ec }
@@ -115,11 +120,10 @@ end
 
 -- Whether the rest of the line after col is only whitespace or a trailing comment
 local function only_trailing(buf, row, col)
-    local rest = line_at(buf, row):sub(col + 1)
-    local s = rest:find('%S')
+    local s = line_at(buf, row):find('%S', col + 1)
     if not s then return true end
     local ok, node = pcall(vim.treesitter.get_node, {
-        bufnr = buf, pos = { row, col + s - 1 }, ignore_injections = false,
+        bufnr = buf, pos = { row, s - 1 }, ignore_injections = false,
     })
     return ok and node ~= nil and node:type():find('comment') ~= nil
 end
@@ -131,8 +135,8 @@ local function to_selection(buf, r, kind)
     r = r and trim(buf, r)
     if not r then return nil end
     local sr, sc, er, ec = r[1], r[2], r[3], r[4]
-    local head = line_at(buf, sr):sub(1, sc):match('^%s*$') ~= nil
-    if head and only_trailing(buf, er, ec) and (kind == 'inner' or sr ~= er) then
+    local head = sc == 0 or (line_at(buf, sr):find('%S') or math.huge) > sc
+    if head and (kind == 'inner' or sr ~= er) and only_trailing(buf, er, ec) then
         return { sr, 0, er, #line_at(buf, er), mode = 'V' }
     end
     return { sr, sc, er, ec, mode = 'v' }
@@ -266,17 +270,18 @@ local function main_node(ltree, q)
     return node
 end
 
--- Units containing pos, from innermost to outermost (walking up injected languages)
-local function collect_units(buf, pos)
+-- Visit units from innermost to outermost, stopping as soon as the
+-- selection is known. Each enclosing language may contribute more units.
+local function visit_units(buf, pos, visit)
     local parser = get_parser(buf)
-    if not parser then return {} end
+    if not parser then return end
     local row, col = pos[1], pos[2]
     -- Parse the cursor line including injections (the tree may be stale if no highlighter runs)
     pcall(parser.parse, parser, { row, row + 1 })
 
     local q = { row, col, row, col }
-    local ltree = parser:language_for_range(q)
-    local units, seen = {}, {}
+    local inner = parser:language_for_range(q)
+    local ltree, seen = inner, {}
     while ltree do
         local node = ltree:named_node_for_range(q, { ignore_injections = true })
         while node do
@@ -284,20 +289,18 @@ local function collect_units(buf, pos)
                 local key = table.concat(range_of(node), ',')
                 if not seen[key] then
                     seen[key] = true
-                    table.insert(units, node)
+                    if visit(node) then return end
                 end
             end
             node = node:parent()
         end
         ltree = ltree:parent()
     end
-    if #units == 0 then
-        -- For syntax not covered by the table (CSS rules, Markdown...), fall back to the
-        -- main node at the cursor, as treesitter-unit does
-        local main = main_node(parser:language_for_range(q), q)
-        if main then table.insert(units, main) end
+    if not next(seen) then
+        -- Syntax not covered by the table (CSS rules, Markdown...).
+        local main = main_node(inner, q)
+        if main then visit(main) end
     end
-    return units
 end
 
 local function cmp(a1, a2, b1, b2)
@@ -351,23 +354,29 @@ local function select(buf, sel)
     vim.api.nvim_win_set_cursor(0, { er + 1, ec })
 end
 
-local function is_blank(buf, row)
-    return row >= 0 and row < vim.api.nvim_buf_line_count(buf) and line_at(buf, row):match('^%s*$') ~= nil
+-- Vim skips lines containing only spaces and tabs. Check the remaining
+-- candidates with Lua's %s as well (e.g. a line with a form feed).
+local function nonblank(buf, row, step)
+    local find = step == 1 and vim.fn.nextnonblank or vim.fn.prevnonblank
+    while true do
+        row = find(row + 1) - 1
+        if row < 0 then return nil end
+        if line_at(buf, row):find('%S') then return row end
+        row = row + step
+    end
 end
 
 -- A linewise "around" includes the following blank lines like `ap`, or the preceding
 -- ones if none follow (as treesitter-unit does), so deleting it removes the separator
 local function absorb_blank_lines(buf, sel)
-    local er = sel[3]
-    while is_blank(buf, er + 1) do er = er + 1 end
-    if er == sel[3] then
-        local sr = sel[1]
-        while is_blank(buf, sr - 1) do sr = sr - 1 end
-        sel[1] = sr
+    local after = nonblank(buf, sel[3] + 1, 1) or vim.api.nvim_buf_line_count(buf)
+    if after > sel[3] + 1 then
+        sel[3] = after - 1
+        sel[4] = #line_at(buf, sel[3])
     else
-        sel[3] = er
+        local before = nonblank(buf, sel[1] - 1, -1) or -1
+        sel[1] = before + 1
     end
-    sel[4] = #line_at(buf, sel[3])
 end
 
 -- Last visual selection made by this plugin (to detect repeating the same object)
@@ -394,7 +403,6 @@ function M.select(kind)
         pos = { c[1] - 1, c[2] }
     end
 
-    local units = collect_units(buf, pos)
     local function sel_of(node, k)
         local sel = to_selection(buf, k == 'inner' and inner_range(buf, node) or range_of(node), k)
         if sel and k == 'around' and sel.mode == 'V' then absorb_blank_lines(buf, sel) end
@@ -405,36 +413,34 @@ function M.select(kind)
     end
 
     local chosen
-    -- Switch within the same unit: around on its contents selects the whole unit,
-    -- inner on the whole unit selects its contents (unless the same object is repeated)
     local repeated = last and last.buf == buf and last.kind == kind and base and same(last.sel, base)
-    if base and not collapsed and not repeated then
-        local other = kind == 'inner' and 'around' or 'inner'
-        for _, node in ipairs(units) do
+    local switching = base and not collapsed and not repeated
+    local other = kind == 'inner' and 'around' or 'inner'
+    visit_units(buf, pos, function(node)
+        local sel
+        if switching then
+            -- An exact match of the other object takes priority over expansion.
             local cur = sel_of(node, other)
             if cur and same(cur, base) then
-                local sel = sel_of(node, kind)
-                if sel and not same(sel, base) then chosen = sel end
-                break
-            end
-        end
-    end
-
-    -- Otherwise expand to the next unit strictly containing the current selection
-    if not chosen then
-        for _, node in ipairs(units) do
-            local sel = sel_of(node, kind)
-            if sel then
-                if not base or collapsed or strictly_contains({ sel[1], sel[2], sel[3], sel[4] }, base) then
-                    count = count - 1
-                end
-                if count == 0 then
+                switching = false
+                sel = sel_of(node, kind)
+                if sel and not same(sel, base) then
                     chosen = sel
-                    break
+                    return true
                 end
             end
         end
-    end
+
+        -- Keep the first eligible expansion while looking for an exact match.
+        if not chosen then
+            sel = sel or sel_of(node, kind)
+            if sel and (not base or collapsed or strictly_contains(sel, base)) then
+                count = count - 1
+                if count == 0 then chosen = sel end
+            end
+        end
+        return chosen and not switching
+    end)
 
     if not chosen then
         if not visual then
